@@ -1,197 +1,151 @@
 import {ParseResultType, fromUrl, parseDomain} from 'parse-domain';
 import Cloudflare from 'cloudflare';
+import type {RecordCreateParams, RecordUpdateParams} from 'cloudflare/resources/dns/records';
+import {isIP} from 'node:net';
 
-import {DomainRecordList, Record, RecordData, ZoneData, ZoneMap} from '../types/index.js';
-import IPUtils from './ip-utils.js';
+import {Auth, DomainRecordList, Record, RecordData, ZoneMap} from '../types/index.js';
+import {SyncError} from './sync-error.js';
 
-const ipv4Regex = /^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/u;
-const ipv6Regex =
-  /^(?:(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){6})(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:::(?:(?:(?:[0-9a-fA-F]{1,4})):){5})(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})))?::(?:(?:(?:[0-9a-fA-F]{1,4})):){4})(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,1}(?:(?:[0-9a-fA-F]{1,4})))?::(?:(?:(?:[0-9a-fA-F]{1,4})):){3})(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,2}(?:(?:[0-9a-fA-F]{1,4})))?::(?:(?:(?:[0-9a-fA-F]{1,4})):){2})(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,3}(?:(?:[0-9a-fA-F]{1,4})))?::(?:(?:[0-9a-fA-F]{1,4})):)(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,4}(?:(?:[0-9a-fA-F]{1,4})))?::)(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9]))\.){3}(?:(?:25[0-5]|(?:[1-9]|1[0-9]|2[0-4])?[0-9])))))))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,5}(?:(?:[0-9a-fA-F]{1,4})))?::)(?:(?:[0-9a-fA-F]{1,4})))|(?:(?:(?:(?:(?:(?:[0-9a-fA-F]{1,4})):){0,6}(?:(?:[0-9a-fA-F]{1,4})))?::))))$/u;
+type PreparedRecord = Record & {
+  name: string;
+  content: string;
+  type: NonNullable<Record['type']>;
+  ttl: number;
+};
 
 export default class CloudflareClient {
   private cloudflare: Cloudflare;
 
   private zoneMap: ZoneMap = new Map();
 
-  constructor(auth: Cloudflare.AuthObject) {
-    this.cloudflare = new Cloudflare(auth);
-
-    this.updateZoneMap();
-  }
-
-  public async syncRecord(record: Record, ip?: string): Promise<RecordData> {
-    const recordIds: Map<string, string> = await this.getRecordIdsForRecords([record]);
-    const ipToUse = ip ? ip : await IPUtils.getIpv4();
-
-    const zoneId = await this.getZoneIdByRecordName(record.name);
-    const recordId = recordIds.get(this.getRecordIdMapKey(record));
-
-    const recordExists: boolean = recordId !== undefined;
-    if (recordExists) {
-      const result: RecordData = await this.updateRecord(zoneId, recordId, record, ipToUse);
-
-      return result;
-    }
-    const result: RecordData = await this.createRecord(zoneId, record, ipToUse);
-
-    return result;
-  }
-
-  public async syncRecords(records: Array<Record>, ip?: string): Promise<Array<RecordData>> {
-    const recordIds: Map<string, string> = await this.getRecordIdsForRecords(records);
-    const ipToUse = ip ? ip : await IPUtils.getIpv4();
-
-    const resultPromises: Array<Promise<RecordData>> = records.map(async (record: Record): Promise<RecordData> => {
-      const zoneId = await this.getZoneIdByRecordName(record.name);
-      const recordId = recordIds.get(this.getRecordIdMapKey(record));
-
-      const recordExists: boolean = recordId !== undefined;
-      if (recordExists) {
-        const currentResult: RecordData = await this.updateRecord(zoneId, recordId, record, ipToUse);
-
-        return currentResult;
-      }
-      const currentResult: RecordData = await this.createRecord(zoneId, record, ipToUse);
-
-      return currentResult;
+  constructor(auth: Auth) {
+    const isUserServiceKey = auth.key?.startsWith('v1.0-');
+    this.cloudflare = new Cloudflare({
+      apiEmail: auth.key && !isUserServiceKey ? (auth.email ?? null) : null,
+      apiKey: !isUserServiceKey ? auth.key || null : null,
+      apiToken: auth.key ? null : auth.token || null,
+      userServiceKey: isUserServiceKey ? auth.key : null,
+      timeout: 10_000,
     });
-
-    const results: Array<RecordData> = await Promise.all(resultPromises);
-
-    return results;
   }
 
-  public async removeRecordByNameAndType(recordName: string, recordType?: string): Promise<void> {
-    const recordTypeToUse = recordType ? recordType : 'A';
+  public async syncRecords(records: Array<Record>): Promise<Array<RecordData>> {
+    const existingRecords = await this.getRecordDataForRecords(records);
+    const existingByKey = new Map(existingRecords.map((record) => [this.getRecordIdMapKey(record), record]));
+    const settled = await Promise.allSettled(
+      records.map(async (record): Promise<RecordData> => {
+        const zoneId = await this.getZoneIdByRecordName(record.name);
+        const existing = existingByKey.get(this.getRecordIdMapKey(record));
+        if (existing && this.isUnchanged(existing, record)) {
+          return existing;
+        }
 
+        return existing ? this.updateRecord(zoneId, existing.id, record) : this.createRecord(zoneId, record);
+      }),
+    );
+
+    const succeeded: Array<RecordData> = [];
+    const failed: Array<{record: Record; error: Error}> = [];
+    for (const [index, result] of settled.entries()) {
+      if (result.status === 'fulfilled') {
+        succeeded.push(result.value);
+      } else {
+        failed.push({record: records[index], error: toError(result.reason)});
+      }
+    }
+    if (failed.length > 0) {
+      throw new SyncError(succeeded, failed);
+    }
+
+    return succeeded;
+  }
+
+  public async planRecords(records: Array<Record>): Promise<Array<{record: Record; action: 'create' | 'update' | 'unchanged'; before?: RecordData; after: Record}>> {
+    const existingRecords = await this.getRecordDataForRecords(records);
+    const existingByKey = new Map(existingRecords.map((record) => [this.getRecordIdMapKey(record), record]));
+
+    return records.map((record) => {
+      const before = existingByKey.get(this.getRecordIdMapKey(record));
+      return {record, before, after: record, action: before ? (this.isUnchanged(before, record) ? 'unchanged' : 'update') : 'create'};
+    });
+  }
+
+  public async removeRecordByNameAndType(recordName: string, recordType = 'A'): Promise<void> {
     const zoneId = await this.getZoneIdByRecordName(recordName);
-    const recordId = await this.getRecordIdByNameAndType(recordName, recordTypeToUse);
+    const recordId = await this.getRecordIdByNameAndType(recordName, recordType);
 
-    await this.cloudflare.dnsRecords.del(zoneId, recordId);
-  }
-
-  public async getRecordDataForRecord(record: Record): Promise<RecordData> {
-    const domain = this.getDomainByRecordName(record.name);
-
-    const recordDataForDomain: Array<RecordData> = await this.getRecordsByDomain(domain);
-
-    const recordData: RecordData = recordDataForDomain.find((singleRecordData: RecordData): boolean => record.name.toLowerCase() === singleRecordData.name.toLowerCase());
-
-    return recordData;
+    await this.cloudflare.dns.records.delete(recordId, {zone_id: zoneId});
   }
 
   public async getRecordDataForRecords(records: Array<Record>): Promise<Array<RecordData>> {
-    const domains: Array<string> = this.getDomainsFromRecords(records);
+    const recordsByDomain = await Promise.all(this.getDomainsFromRecords(records).map((domain) => this.getRecordsByDomain(domain)));
 
-    const recordDataPromises = domains.map(async (domain): Promise<Array<RecordData>> => {
-      const recordDataForDomain = await this.getRecordsByDomain(domain);
-
-      const recordDataForDomainFilteredByRecords = recordDataForDomain.filter((singleRecordData: RecordData): boolean =>
-        records.some((record: Record): boolean => record.name.toLowerCase() === singleRecordData.name.toLowerCase()),
+    return recordsByDomain
+      .flat()
+      .filter((record): boolean =>
+        records.some(
+          (requestedRecord): boolean =>
+            requestedRecord.name.toLowerCase() === record.name.toLowerCase() && (requestedRecord.type === undefined || requestedRecord.type === record.type),
+        ),
       );
-
-      return recordDataForDomainFilteredByRecords;
-    });
-
-    const recordDataForDomains: Array<Array<RecordData>> = await Promise.all(recordDataPromises);
-    const recordData = [].concat(...recordDataForDomains);
-
-    return recordData;
   }
 
   public async getRecordDataForDomains(domains: Array<string>): Promise<DomainRecordList> {
-    const recordDataPromises = domains.map((domain: string) => this.getRecordDataForDomain(domain));
+    const recordsByDomain = await Promise.all(domains.map(async (domain) => [domain, await this.getRecordDataForDomain(domain)] as const));
 
-    const recordDataForDomains = await Promise.all(recordDataPromises);
-
-    const recordData: DomainRecordList = {};
-    recordDataForDomains.forEach((recordDataForDomain, index): void => {
-      recordData[domains[index]] = recordDataForDomain;
-    });
-
-    return recordData;
+    return Object.fromEntries(recordsByDomain);
   }
 
-  public async getRecordDataForDomain(domain: string): Promise<Array<RecordData>> {
-    const recordData: Array<RecordData> = await this.getRecordsByDomain(domain);
-
-    return recordData;
+  public getRecordDataForDomain(domain: string): Promise<Array<RecordData>> {
+    return this.getRecordsByDomain(domain);
   }
 
-  private async createRecord(zoneId: string, record: Record, ip?: string): Promise<RecordData> {
-    const dnsRecord: Cloudflare.DnsRecord = {
+  private async createRecord(zoneId: string, record: Record): Promise<RecordData> {
+    const dnsRecord = this.prepareRecord(record);
+    const response = await this.cloudflare.dns.records.create({zone_id: zoneId, ...dnsRecord} as RecordCreateParams);
+
+    return response as RecordData;
+  }
+
+  private async updateRecord(zoneId: string, recordId: string, record: Record): Promise<RecordData> {
+    const dnsRecord = this.prepareRecord(record);
+    const response = await this.cloudflare.dns.records.update(recordId, {zone_id: zoneId, ...dnsRecord} as RecordUpdateParams);
+
+    return response as RecordData;
+  }
+
+  private prepareRecord(record: Record): PreparedRecord {
+    const dnsRecord: PreparedRecord = {
       ...record,
       name: record.name.toLowerCase(),
-      content: record.content ? record.content : ip,
-      type: record.type ? record.type : 'A',
-      ttl: record.ttl ? record.ttl : 1,
+      content: record.content || '',
+      type: record.type || 'A',
+      ttl: record.ttl || 1,
     };
 
     if (!dnsRecord.content) {
-      throw Error(`Could not create Record "${dnsRecord.name}": Content is missing!`);
+      throw Error(`Could not sync record "${dnsRecord.name}": content is missing.`);
     }
 
-    if (dnsRecord.type === 'A') {
-      if (!dnsRecord.content.match(ipv4Regex)) {
-        throw Error(`Could not create Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid ipv4!`);
-      }
-    } else if (dnsRecord.type === 'AAAA') {
-      if (!dnsRecord.content.match(ipv6Regex)) {
-        throw Error(`Could not create Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid ipv6!`);
-      }
-    } else if (dnsRecord.type === 'CNAME') {
-      const parsedDomain = parseDomain(fromUrl(dnsRecord.content));
-      if (parsedDomain.type !== ParseResultType.Listed || !parsedDomain.domain) {
-        throw Error(`Could not create Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid domain name!`);
-      }
+    if (dnsRecord.type === 'A' && isIP(dnsRecord.content) !== 4) {
+      throw Error(`Could not sync record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid IPv4 address.`);
+    }
+    if (dnsRecord.type === 'AAAA' && isIP(dnsRecord.content) !== 6) {
+      throw Error(`Could not sync record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid IPv6 address.`);
+    }
+    if (dnsRecord.type === 'CNAME' && !this.isValidDomain(dnsRecord.content)) {
+      throw Error(`Could not sync record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid domain name.`);
     }
 
-    const response = (await this.cloudflare.dnsRecords.add(zoneId, dnsRecord as Cloudflare.DnsRecord)) as {result: RecordData};
-
-    return response.result;
-  }
-
-  private async updateRecord(zoneId: string, recordId: string, record: Record, ip?: string): Promise<RecordData> {
-    const dnsRecord: Cloudflare.DnsRecord = {
-      ...record,
-      name: record.name.toLowerCase(),
-      content: record.content ? record.content : ip,
-      type: record.type ? record.type : 'A',
-      ttl: record.ttl ? record.ttl : 1,
-    };
-
-    if (!dnsRecord.content) {
-      throw Error(`Could not update Record "${dnsRecord.name}": Content is missing!`);
-    }
-
-    if (dnsRecord.type === 'A') {
-      if (!dnsRecord.content.match(ipv4Regex)) {
-        throw Error(`Could not update Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid ipv4!`);
-      }
-    } else if (dnsRecord.type === 'AAAA') {
-      if (!dnsRecord.content.match(ipv6Regex)) {
-        throw Error(`Could not update Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid ipv6!`);
-      }
-    } else if (dnsRecord.type === 'CNAME') {
-      const parsedDomain = parseDomain(fromUrl(dnsRecord.content));
-      if (parsedDomain.type !== ParseResultType.Listed || !parsedDomain.domain) {
-        throw Error(`Could not update Record "${dnsRecord.name}": '${dnsRecord.content}' is not a valid domain name!`);
-      }
-    }
-
-    const response = (await this.cloudflare.dnsRecords.edit(zoneId, recordId, dnsRecord)) as {result: RecordData};
-
-    return response.result;
+    return dnsRecord;
   }
 
   private async updateZoneMap(): Promise<void> {
-    const response = (await this.cloudflare.zones.browse()) as {result: Array<ZoneData>};
-    const zones = response.result;
-
-    this.zoneMap = new Map();
-    for (const zone of zones) {
-      this.zoneMap.set(zone.name, zone.id);
+    const zones: ZoneMap = new Map();
+    for await (const zone of this.cloudflare.zones.list()) {
+      zones.set(zone.name.toLowerCase(), zone.id);
     }
+    this.zoneMap = zones;
   }
 
   private async getRecordIdByNameAndType(recordName: string, recordType: string): Promise<string> {
@@ -207,102 +161,79 @@ export default class CloudflareClient {
   }
 
   private async getRecordByNameAndType(recordName: string, recordType: string): Promise<RecordData> {
-    const domain = this.getDomainByRecordName(recordName);
+    const records = await this.getRecordsByDomain(this.getDomainByRecordName(recordName));
+    const record = records.find((entry): boolean => entry.name.toLowerCase() === recordName.toLowerCase() && entry.type.toLowerCase() === recordType.toLowerCase());
 
-    const records = await this.getRecordsByDomain(domain);
-
-    const record = records.find(
-      (currentRecord: RecordData): boolean => currentRecord.name.toLowerCase() === recordName.toLowerCase() && currentRecord.type.toLowerCase() === recordType.toLowerCase(),
-    );
-
-    const recordNotFound = record === undefined;
-    if (recordNotFound) {
+    if (!record) {
       throw new Error(`Record '${recordName}' not found.`);
     }
 
     return record;
   }
 
-  private async getRecordIdsForRecords(records: Array<Record>): Promise<Map<string, string>> {
-    const recordIdMap: Map<string, string> = new Map();
-
-    const recordData = await this.getRecordDataForRecords(records);
-
-    for (const record of recordData) {
-      recordIdMap.set(this.getRecordIdMapKey(record), record.id);
-    }
-
-    return recordIdMap;
+  private isUnchanged(existing: RecordData, desired: Record): boolean {
+    const prepared = this.prepareRecord(desired);
+    return (
+      existing.name.toLowerCase() === prepared.name &&
+      existing.type === prepared.type &&
+      existing.content === prepared.content &&
+      existing.ttl === prepared.ttl &&
+      (desired.proxied === undefined || existing.proxied === desired.proxied)
+    );
   }
 
   private getRecordIdMapKey(record: Record): string {
-    const recordName = record.name.toLowerCase();
-    const recordType = record.type ? record.type.toLowerCase() : 'a';
-
-    return `"${recordName}"_"${recordType}"`;
+    return `${record.name.toLowerCase()}\u0000${(record.type || 'A').toLowerCase()}`;
   }
 
   private async getRecordsByDomain(domain: string): Promise<Array<RecordData>> {
     const zoneId = await this.getZoneIdByDomain(domain);
-
     const records: Array<RecordData> = [];
 
-    let pageIndex = 1;
-    let allRecordsFound = false;
-    const recordsPerPage = 5000;
-
-    while (!allRecordsFound) {
-      const response = (await (this.cloudflare as any).dnsRecords.browse(zoneId, {
-        page: pageIndex,
-        per_page: recordsPerPage,
-      })) as {result: Array<RecordData>};
-
-      records.push(...response.result);
-
-      allRecordsFound = response.result.length < recordsPerPage;
-
-      pageIndex++;
+    for await (const record of this.cloudflare.dns.records.list({zone_id: zoneId, per_page: 5000})) {
+      records.push(record as RecordData);
     }
 
     return records;
   }
 
   private async getZoneIdByDomain(domain: string): Promise<string> {
-    if (this.zoneMap.has(domain)) {
-      const zoneId = this.zoneMap.get(domain.toLowerCase());
-
+    const normalizedDomain = domain.toLowerCase();
+    let zoneId = this.zoneMap.get(normalizedDomain);
+    if (zoneId) {
       return zoneId;
     }
+
     await this.updateZoneMap();
-
-    if (!this.zoneMap.has(domain)) {
-      throw new Error(`Could not find domain '${domain}'. Make sure the domain is set up for your cloudflare account.`);
+    zoneId = this.zoneMap.get(normalizedDomain);
+    if (!zoneId) {
+      throw new Error(`Could not find domain '${normalizedDomain}'. Make sure the domain is set up for your cloudflare account.`);
     }
-
-    const zoneId = this.zoneMap.get(domain.toLowerCase());
 
     return zoneId;
   }
 
   private getDomainsFromRecords(records: Array<Record>): Array<string> {
-    const domains = records.map((record) => this.getDomainByRecordName(record.name)).filter((domain, index, domainList) => domainList.indexOf(domain.toLowerCase()) === index);
-
-    return domains;
+    return [...new Set(records.map((record) => this.getDomainByRecordName(record.name)))];
   }
 
   private getDomainByRecordName(recordName: string): string {
-    const parsedDomain = parseDomain(fromUrl(recordName));
+    const parsedDomain = parseDomain(fromUrl(recordName.replace(/^\*\./, '')));
 
     if (parsedDomain.type !== ParseResultType.Listed || !parsedDomain.domain) {
       throw new Error(`Could not parse domain. '${JSON.stringify(recordName)}' is not a valid record name.`);
     }
 
-    let domain = '';
-    domain += parsedDomain.domain;
-    for (const tld of parsedDomain.topLevelDomains) {
-      domain += `.${tld}`;
-    }
-
-    return domain.toLowerCase();
+    return [parsedDomain.domain, ...parsedDomain.topLevelDomains].join('.').toLowerCase();
   }
+
+  private isValidDomain(value: string): boolean {
+    const parsedDomain = parseDomain(fromUrl(value));
+
+    return parsedDomain.type === ParseResultType.Listed && Boolean(parsedDomain.domain);
+  }
+}
+
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value));
 }

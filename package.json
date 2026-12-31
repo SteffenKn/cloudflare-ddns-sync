@@ -1,6 +1,6 @@
 {
   "name": "cloudflare-ddns-sync",
-  "version": "3.0.2",
+  "version": "4.0.1",
   "description": "A simple module to update DNS records on Cloudflare whenever you want",
   "main": "dist/index.js",
   "author": "Steffen Knaup <SteffenKnaup@hotmail.de>",
@@ -20,32 +20,35 @@
     "url": "git://github.com:Steffen982/cloudflare-ddns-sync.git"
   },
   "scripts": {
-    "build": "tsc",
+    "clean": "rm -rf dist coverage",
+    "build": "npm run clean && tsc",
     "lint": "prettier -c ./src",
     "lint:fix": "prettier -w ./src",
+    "prepublishOnly": "npm run lint && npm run build",
     "test": "c8 mocha dist/tests/*.js --timeout 15000 --exit",
     "test:coverage": "npm run test:coverage-check && npm run test:coverage-report",
     "test:coverage-check": "c8 check-coverage --lines 70 --functions 70 --branches 70",
     "test:coverage-report": "c8 report"
   },
   "dependencies": {
-    "cloudflare": "2.9.1",
-    "node-cron": "3.0.3",
-    "parse-domain": "8.0.2",
-    "public-ip": "6.0.2"
+    "cloudflare": "7.5.0",
+    "node-cron": "4.7.0",
+    "parse-domain": "8.5.0",
+    "public-ip": "8.0.0"
   },
   "devDependencies": {
-    "@types/chai": "4.3.14",
-    "@types/cloudflare": "^2.7.14",
+    "@types/chai": "5.2.3",
     "@types/minimist": "1.2.5",
-    "@types/mocha": "10.0.6",
-    "@types/node": "20.11.30",
-    "@types/node-cron": "3.0.11",
-    "c8": "9.1.0",
-    "chai": "5.1.0",
+    "@types/mocha": "10.0.10",
+    "@types/node": "26.6.12",
+    "c8": "12.0.0",
+    "chai": "6.3.0",
     "minimist": "1.2.8",
-    "mocha": "10.3.0",
-    "prettier": "^3.2.5",
-    "typescript": "5.4.3"
+    "mocha": "12.0.3",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
