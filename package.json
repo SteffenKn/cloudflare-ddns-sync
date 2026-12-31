@@ -17,7 +17,7 @@
   "homepage": "https://cddnss.knaup.pw/",
   "repository": {
     "type": "git",
-    "url": "git://github.com:Steffen982/cloudflare-ddns-sync.git"
+    "url": "git+https://github.com/SteffenKn/cloudflare-ddns-sync.git"
   },
   "scripts": {
     "clean": "rm -rf dist coverage",
