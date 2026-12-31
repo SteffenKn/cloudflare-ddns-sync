@@ -2,6 +2,10 @@
 
 ## v4
 
+### v4.0.1
+
+- ⬆️ Update dependencies
+
 ### v4.0.0
 
 - 🐛 Fix domain parsing for wildcard DNS record names such as `*.example.com`.
